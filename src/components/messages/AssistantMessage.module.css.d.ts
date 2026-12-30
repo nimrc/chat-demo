@@ -1,5 +1,7 @@
 declare const styles: {
   readonly "message": string;
+  readonly "modelMeta": string;
+  readonly "modelIcon": string;
   readonly "actions": string;
   readonly "waiting": string;
   readonly "waitingDot": string;

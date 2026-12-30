@@ -1,5 +1,7 @@
 import { useEffect } from 'react'
 import { useTranslate } from '../i18n/index.js'
+import { initAuth, useAuth } from '../services/auth.js'
+import { initModels } from '../services/models.js'
 import { useSettings } from '../services/settings.js'
 import { useIsMobile, useMobileViewport, usePreventPageScroll } from './viewport.js'
 import {
@@ -29,6 +31,7 @@ import styles from './App.module.css'
 export const App = () => {
   const t = useTranslate()
   const isMobile = useIsMobile()
+  const authStatus = useAuth((state) => state.status)
   const locale = useSettings((state) => state.locale)
   // 移动端侧边栏以独立抽屉管理开合状态
   const siderCollapsed = useSettings((state) => state.siderCollapsed) && !isMobile
@@ -68,9 +71,20 @@ export const App = () => {
   useEffect(closeMobileSider, [activeId, isMobile])
 
   useEffect(() => {
-    void initChat()
-    // 首次打开先在设置里输入 API Key
-    ensureApiKey()
+    let active = true
+    void initAuth().then((status) => {
+      if (!active || status === 'loading') {
+        return
+      }
+      void initChat()
+      void initModels()
+      if (status === 'standalone') {
+        ensureApiKey()
+      }
+    })
+    return () => {
+      active = false
+    }
   }, [])
 
   return (
@@ -93,7 +107,7 @@ export const App = () => {
           ) : null}
           <div className={styles.content}>
             {siderCollapsed ? <CollapsedSider /> : null}
-            {!ready || (activeId !== null && !session) ? (
+            {authStatus === 'loading' || !ready || (activeId !== null && !session) ? (
               <div className={styles.loadingView}>
                 {isMobile ? <MobileHeader /> : null}
                 <div className={styles.loadingState} role="status" aria-live="polite">

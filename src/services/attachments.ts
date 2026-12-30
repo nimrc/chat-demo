@@ -1,11 +1,10 @@
 import { create } from 'zustand'
 import type { LinkedMessage, TranslationMessage } from '../i18n/index.js'
 import { getAbortReason, throwIfAborted } from '../utils/abort.js'
-import { isUploadImageOversized } from '../utils/resizeUploadImage.js'
-import { uploadFile } from './api/client.js'
+import { resizeUploadImage, isUploadImageOversized } from '../utils/resizeUploadImage.js'
 import { classifyApiError, getUploadErrorInfo, isRetryableApiError } from './api/errors.js'
 import type { FilePurpose } from './api/types.js'
-import { loadFile } from './chat/db.js'
+import { loadFile, saveFiles } from './chat/db.js'
 import type { FileAttachment } from './chat/types.js'
 import { ACCEPT_FILE_EXTS } from './uploadExts.js'
 
@@ -120,9 +119,10 @@ const next = () => {
   }
 }
 
-/** 排队上传，最多同时上传 MAX_CONCURRENT 个；排队期间中止的任务不会发出请求 */
+/** 排队持久化附件到 YuAI Chat 服务端（图片自动缩放）并返回本地/服务端统一的 id */
 const enqueueUpload = (
-  apiKey: string,
+  _apiKey: string,
+  id: string,
   file: Blob,
   name: string,
   isImage: boolean,
@@ -135,8 +135,11 @@ const enqueueUpload = (
         return
       }
       try {
-        const body = file instanceof File ? file : new File([file], name, { type: file.type })
-        resolve((await uploadFile(apiKey, body, getUploadPurpose(name, isImage), signal)).id)
+        const rawFile = file instanceof File ? file : new File([file], name, { type: file.type })
+        const processed = isImage ? await resizeUploadImage(rawFile, signal) : rawFile
+        throwIfAborted(signal)
+        await saveFiles([{ id, blob: processed }])
+        resolve(id)
       } catch (error) {
         reject(error)
       }
@@ -181,7 +184,7 @@ export const uploadAttachment = (
   }
   const controller = new AbortController()
   setTask(id, { status: 'uploading' })
-  const promise = enqueueUpload(apiKey, blob, name, isImage, controller.signal)
+  const promise = enqueueUpload(apiKey, id, blob, name, isImage, controller.signal)
     .then((serverId) => {
       setTask(id, { status: 'done', serverId })
       return serverId

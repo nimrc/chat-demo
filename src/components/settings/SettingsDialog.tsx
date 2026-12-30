@@ -17,7 +17,8 @@ import {
   importHistory,
 } from '../../services/chat/backup.js'
 import { useIsMobile } from '../../app/viewport.js'
-import { useChatStore } from '../../services/chat/store.js'
+import { signOut, useAuth } from '../../services/auth.js'
+import { syncSessions, useChatStore } from '../../services/chat/store.js'
 import { regionCodes, getRegionName, provinces } from '../../services/location.js'
 import {
   isChineseBrowser,
@@ -63,6 +64,8 @@ const SettingsContent = ({
 }) => {
   const t = useTranslate()
   const isMobile = useIsMobile()
+  const authStatus = useAuth((state) => state.status)
+  const managed = authStatus === 'managed'
   // 打开时按调用方指定的分组选中，之后在弹窗内切换
   const [section, setSection] = useState(() => useSettingsDialog.getState().section)
   // 切换分组不丢失正在输入的 API Key
@@ -104,12 +107,13 @@ const SettingsContent = ({
             <>
               <ThemeSetting />
               <LocaleSetting />
-              <TtsVoiceSetting />
+              {managed ? null : <TtsVoiceSetting />}
               <LocationSetting />
             </>
           ) : (
             <>
-              <ApiKeyField editor={apiKeyEditor} />
+              {managed ? <AccountSetting /> : <ApiKeyField editor={apiKeyEditor} />}
+              {managed ? <SyncHistory disabled={historyBusy} /> : null}
               <ImportHistory historyImport={historyImport} disabled={historyBusy} />
               <ExportHistory disabled={historyBusy} />
               <SettingCell
@@ -127,7 +131,7 @@ const SettingsContent = ({
                   </Button>
                 }
               />
-              {isMobile ? <ApiKeyConfirm editor={apiKeyEditor} /> : null}
+              {!managed && isMobile ? <ApiKeyConfirm editor={apiKeyEditor} /> : null}
             </>
           )}
         </div>
@@ -135,6 +139,68 @@ const SettingsContent = ({
       {historyImport.file ? <ImportConfirm historyImport={historyImport} /> : null}
       {historyDelete.opened ? <DeleteAllConfirm historyDelete={historyDelete} /> : null}
     </>
+  )
+}
+
+const AccountSetting = () => {
+  const t = useTranslate()
+  const user = useAuth((state) => state.user)
+  const consoleUrl = useAuth((state) => state.consoleUrl)
+  if (!user) {
+    return null
+  }
+  return (
+    <SettingCell
+      label={t('accountLabel')}
+      description={user.email}
+      status={null}
+      action={
+        <div className={styles.accountActions}>
+          <Button
+            variant="outlined"
+            size="m"
+            onClick={() => window.open(consoleUrl, '_blank', 'noopener,noreferrer')}
+          >
+            {t('yuaiConsole')}
+          </Button>
+          <Button variant="dangerOutlined" size="m" onClick={signOut}>
+            {t('signOut')}
+          </Button>
+        </div>
+      }
+    />
+  )
+}
+
+const SyncHistory = ({ disabled }: { disabled: boolean }) => {
+  const t = useTranslate()
+  const [busy, setBusy] = useState(false)
+  const onSync = async () => {
+    setBusy(true)
+    try {
+      await syncSessions(true)
+      showToast({ key: 'synced' })
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <SettingCell
+      label={t('syncHistory')}
+      description={t('syncHistoryDescription')}
+      status={null}
+      action={
+        <Button
+          variant="outlined"
+          size="m"
+          className={styles.cellButton}
+          disabled={disabled || busy}
+          onClick={() => void onSync()}
+        >
+          {t('syncNow')}
+        </Button>
+      }
+    />
   )
 }
 

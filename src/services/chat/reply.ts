@@ -20,12 +20,14 @@ import type {
  * 发送前 streamReply 会先补齐 serverId；仍为 null 的是本地没有原件的附件，不进入请求。
  */
 const toFileBlocks = (files: FileAttachment[]): FileBlockParam[] =>
-  files.flatMap(({ serverId, isImage }) =>
+  files.flatMap(({ id, serverId, isImage, name, mimeType }) =>
     serverId
       ? [
           {
             type: isImage ? 'image' : 'document',
-            source: { type: 'file', file_id: serverId },
+            source: { type: 'file', file_id: id },
+            name,
+            mimeType,
           },
         ]
       : []

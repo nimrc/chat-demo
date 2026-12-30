@@ -2,6 +2,8 @@ import { useTranslate } from '../../i18n/index.js'
 import clsx from 'clsx'
 import { memo } from 'react'
 import { IconRefreshOutline16, IconWarningOutline16 } from '../base/icons.js'
+import { useAuth } from '../../services/auth.js'
+import { getModelIcon } from '../../services/models.js'
 import { describeReply } from '../../services/chat/describe.js'
 import { canContinueReply } from '../../services/chat/reply.js'
 import { continueReply, regenerateReply } from '../../services/chat/store.js'
@@ -24,7 +26,7 @@ import {
 } from './BranchSwitcher.js'
 import styles from './AssistantMessage.module.css'
 
-const TOP_UP_URL = 'https://platform.deepseek.com/top_up'
+const TOP_UP_URL = 'https://api.yuai.dev'
 
 export const AssistantMessage = memo(function AssistantMessage({
   sessionId,
@@ -44,7 +46,10 @@ export const AssistantMessage = memo(function AssistantMessage({
   onSelectVersion: SelectMessageVersion
 }) {
   const t = useTranslate()
+  const authStatus = useAuth((state) => state.status)
+  const consoleUrl = useAuth((state) => state.consoleUrl)
   const view = useReplyView(message, streaming)
+  const modelIcon = getModelIcon(message.model)
   const panelEntry = useSearchPanel((state) => state.entry)
   const notice = streaming ? null : describeReply(message)
   // 安全拒绝：已下发的思考与正文按协议丢弃，只显示模板答复。
@@ -58,6 +63,12 @@ export const AssistantMessage = memo(function AssistantMessage({
   const summaryEntry = `${message.id}-summary`
   return (
     <div className={styles.message}>
+      {message.model ? (
+        <div className={styles.modelMeta}>
+          {modelIcon ? <img className={styles.modelIcon} src={modelIcon} alt="" /> : null}
+          <span>{message.model}</span>
+        </div>
+      ) : null}
       {refused ? null : (
         <ReplyArea
           message={message}
@@ -96,7 +107,7 @@ export const AssistantMessage = memo(function AssistantMessage({
           <IconWarningOutline16 />
           <span>
             {notice.text}
-            {notice.action === 'apiKey' ? (
+            {notice.action === 'apiKey' && authStatus !== 'managed' ? (
               <>
                 {' '}
                 <button
@@ -113,7 +124,7 @@ export const AssistantMessage = memo(function AssistantMessage({
                 {' '}
                 <a
                   className={styles.noticeAction}
-                  href={TOP_UP_URL}
+                  href={consoleUrl || TOP_UP_URL}
                   target="_blank"
                   rel="noreferrer"
                 >

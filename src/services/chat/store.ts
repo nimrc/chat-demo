@@ -1,11 +1,11 @@
 import { create } from 'zustand'
 import { getAbortReason, throwIfAborted } from '../../utils/abort.js'
 import { createId } from '../../utils/id.js'
-import { ApiError, streamMessage } from '../api/client.js'
-import type { ChatModel, CreateMessageRequest } from '../api/types.js'
-import { extractFileIds, getFileErrorCode, isRetryableApiError } from '../api/errors.js'
+import { ApiError, generateSessionTitle, streamMessage } from '../api/client.js'
+import { isRetryableApiError } from '../api/errors.js'
+import { isManagedAuth } from '../auth.js'
+import { getActiveModel, hasModel } from '../models.js'
 import {
-  cancelUpload,
   checkImageFileIds,
   describeUploadError,
   uploadAttachment,
@@ -39,29 +39,13 @@ import {
   type UserMessage,
 } from './types.js'
 
-/** deepseek-flash 同时支持深度思考与图片输入 */
-const MODEL: ChatModel = 'deepseek-flash'
-/** 所有生成请求统一携带的助手身份说明 */
-const SYSTEM_PROMPT = '该助手为DeepSeek，由深度求索公司创造。'
+/** 不强制注入 DeepSeek 专属系统提示词，保留各模型自身设定 */
+const SYSTEM_PROMPT = ''
 /** 保留最近打开的详情；当前会话、生成中及尚未成功保存的会话不淘汰。 */
 const SESSION_CACHE_LIMIT = 5
-/** 安全审核固定开启，所有请求都走扩展模式 */
-const SAFETY_CHECK = { level: 'high' } as const
-/** 服务端判定 file_id 失效后，重新补传并重发的最多次数（不含首次请求） */
-const FILE_RETRY_LIMIT = 2
-/** 退避基数，第 n 次重试等待 2^n 倍；连续失败达到上限就放弃，把原始报错展示出来 */
-const FILE_RETRY_BASE_DELAY = 1000
-
-/** 阅读链接始终开启，智能搜索开关控制是否另行声明搜索工具（含边想边搜）。 */
-const serverTools = (search: boolean): CreateMessageRequest['tools'] => {
-  const tools: CreateMessageRequest['tools'] = [
-    { type: 'deepseek_read_url', name: 'deepseek_read_url' },
-  ]
-  if (search) {
-    tools.push({ type: 'deepseek_web_search', name: 'deepseek_web_search' })
-  }
-  return tools
-}
+const SYNC_THROTTLE_MS = 3000
+let lastSyncAt = 0
+let syncInFlight: Promise<void> | null = null
 
 /** 允许自动补标题的请求；手动重命名后取消本轮标题写入，包含主动清空标题的情况。 */
 const titleRequests = new Set<AbortController>()
@@ -231,7 +215,80 @@ export const retrySaveSessions = () => {
   }
 }
 
-/** 离开前先合并尚未绘制的增量；隐藏期间浏览器可能暂停动画帧。 */
+/** 从服务端同步最新会话列表（跨标签页 / 跨设备同步） */
+export const syncSessions = async (force = false): Promise<void> => {
+  if (!isManagedAuth()) {
+    return
+  }
+  const state = get()
+  if (
+    !state.ready ||
+    state.importingHistory ||
+    Object.keys(state.streaming).length > 0 ||
+    unsavedSessions.size > 0 ||
+    deletingSessions.size > 0
+  ) {
+    return
+  }
+  const now = Date.now()
+  if (!force && now - lastSyncAt < SYNC_THROTTLE_MS) {
+    return
+  }
+  if (syncInFlight) {
+    return syncInFlight
+  }
+  const epoch = historyEpoch
+  lastSyncAt = now
+  syncInFlight = (async () => {
+    try {
+      const summaries = sortSessions(await db.loadSessionSummaries())
+      if (epoch !== historyEpoch) {
+        return
+      }
+      const current = get()
+      if (
+        current.importingHistory ||
+        Object.keys(current.streaming).length > 0 ||
+        unsavedSessions.size > 0
+      ) {
+        return
+      }
+      const byId = new Map(summaries.map((s) => [s.id, s]))
+      const nextCache: Record<string, Session> = {}
+      let reloadActive = false
+      for (const [id, cached] of Object.entries(current.sessionCache)) {
+        const remote = byId.get(id)
+        if (!remote) {
+          continue
+        }
+        if (remote.updatedAt !== cached.updatedAt || remote.title !== cached.title) {
+          if (id === current.activeId) {
+            reloadActive = true
+          }
+          continue
+        }
+        nextCache[id] = cached
+      }
+      const nextActiveId =
+        current.activeId !== null && !byId.has(current.activeId) ? null : current.activeId
+      set({
+        sessions: summaries,
+        sessionCache: nextCache,
+        activeId: nextActiveId,
+      })
+      if (reloadActive && nextActiveId) {
+        void ensureSessionLoaded(nextActiveId)
+      }
+    } catch (error) {
+      db.reportStorageError('sync sessions')(error)
+    } finally {
+      syncInFlight = null
+    }
+  })()
+  return syncInFlight
+}
+
+/** 离开前先合并尚未绘制的增量；恢复可见或获焦时自动同步服务端历史。 */
 export const bindChatPersistence = () => {
   const save = () => {
     if (get().importingHistory) {
@@ -250,26 +307,33 @@ export const bindChatPersistence = () => {
   const onVisibilityChange = () => {
     if (document.visibilityState === 'hidden') {
       save()
+    } else if (document.visibilityState === 'visible') {
+      void syncSessions()
     }
   }
+  const onFocus = () => {
+    void syncSessions()
+  }
   document.addEventListener('visibilitychange', onVisibilityChange)
+  window.addEventListener('focus', onFocus)
   window.addEventListener('pagehide', save)
   return () => {
     document.removeEventListener('visibilitychange', onVisibilityChange)
+    window.removeEventListener('focus', onFocus)
     window.removeEventListener('pagehide', save)
   }
 }
 
-/** 按当前开关创建回复：深度思考对应 thinking，智能搜索控制 deepseek_web_search。 */
+/** 按当前模型与思考开关创建回复 */
 const createReply = (): AssistantMessage => {
-  const { thinking, search } = useSettings.getState()
+  const { thinking } = useSettings.getState()
   return {
     id: createId(),
     role: 'assistant',
     createdAt: Date.now(),
-    model: MODEL,
+    model: getActiveModel(),
     thinking,
-    search,
+    search: false,
     prefix: true,
     status: 'pending',
     blocks: [],
@@ -714,13 +778,13 @@ export const continueReply = (sessionId: string, messageId: string) => {
   ) {
     return
   }
-  const { thinking, search } = useSettings.getState()
+  const { thinking } = useSettings.getState()
   const reply: AssistantMessage = {
     ...previous,
-    // 未记录请求配置的回复，续写时使用默认模型和当前开关。
-    model: previous.model ?? MODEL,
+    // 未记录请求配置的回复，续写时使用当前选中模型和开关。
+    model: previous.model ?? getActiveModel(),
     thinking: previous.thinking ?? thinking,
-    search: previous.search ?? search,
+    search: false,
     status: 'pending',
     stopReason: undefined,
     stopDetails: undefined,
@@ -900,93 +964,49 @@ const prepareFiles = async (sessionId: string, request: Request, signal: AbortSi
   }
 }
 
-/** 本次请求实际会用到的服务端 file_id */
-const collectServerFileIds = (request: Request): Set<string> => {
-  const ids = new Set<string>()
-  const add = (files: FileAttachment[]) => {
-    for (const file of files) {
-      if (file.serverId) {
-        ids.add(file.serverId)
-      }
-    }
-  }
-  add(request.question.files)
-  for (const [user] of getContextRounds(request.history)) {
-    add(user.files)
-  }
-  return ids
+const fallbackTitle = (prompt: string) => {
+  const cleaned = prompt.replace(/\s+/g, ' ').trim()
+  return cleaned.length > 24 ? `${cleaned.slice(0, 24)}…` : cleaned
 }
 
-/**
- * 服务端判定 file_id 失效时，清掉对应附件的 serverId 并丢弃旧的上传任务，
- * 下一次补齐会重新读取本地原件上传。报错里点名了 file_id 就只重置这些，
- * 没点名（如 invalid file_id）则重置本次请求用到的全部附件。
- */
-const reuploadInvalidatedFiles = (sessionId: string, request: Request, error: unknown): boolean => {
-  if (!(error instanceof ApiError) || !getFileErrorCode(error)) {
-    return false
-  }
-  const mentioned = extractFileIds(error.message)
-  // 重试时原始快照里还是上一轮已被清掉的 serverId，先换成会话里的最新消息
-  const targets =
-    mentioned.length > 0
-      ? new Set(mentioned)
-      : collectServerFileIds(refreshRequest(sessionId, request))
-  const session = getSession(sessionId)
-  if (targets.size === 0 || !session) {
-    return false
-  }
-  const localIds: string[] = []
-  const messages = session.messages.map((message) => {
-    if (message.role !== 'user') {
-      return message
-    }
-    let changed = false
-    const files = message.files.map((file) => {
-      if (!file.serverId || !targets.has(file.serverId)) {
-        return file
-      }
-      localIds.push(file.id)
-      changed = true
-      return { ...file, serverId: null }
-    })
-    return changed ? { ...message, files } : message
-  })
-  if (localIds.length === 0) {
-    return false
-  }
-  updateSession(sessionId, (current) => ({ ...current, messages }))
-  // 上传任务里可能还留着同一个失效的 serverId，清掉后 ensureServerId 才会重新上传
-  localIds.forEach(cancelUpload)
-  persist(sessionId)
-  return true
-}
+const getReplyPlainText = (reply: AssistantMessage) =>
+  reply.blocks
+    .filter((block): block is Extract<AssistantMessage['blocks'][number], { type: 'text' }> => block.type === 'text')
+    .map((block) => block.text)
+    .join('\n')
+    .trim()
 
-/** 重传前的退避等待；停止生成时立即返回，由调用方按已停止收尾 */
-const waitForRetry = (attempt: number, signal: AbortSignal) =>
-  new Promise<void>((resolve) => {
-    function onAbort() {
-      clearTimeout(timer)
-      resolve()
+const autoGenerateTitle = (
+  sessionId: string,
+  usedModel: string,
+  prompt: string,
+  replyText: string
+) => {
+  const epoch = historyEpoch
+  const titleModel = hasModel('deepseek-v4.1-flash') ? 'deepseek-v4.1-flash' : usedModel
+  const apply = (title: string) => {
+    if (!title || epoch !== historyEpoch || get().importingHistory) {
+      return
     }
-    const timer = setTimeout(
-      () => {
-        signal.removeEventListener('abort', onAbort)
-        resolve()
-      },
-      FILE_RETRY_BASE_DELAY * 2 ** attempt
-    )
-    signal.addEventListener('abort', onAbort, { once: true })
-  })
+    const session = getSession(sessionId)
+    if (!session || session.title) {
+      return
+    }
+    updateSession(sessionId, (current) => (current.title ? current : { ...current, title }))
+    persist(sessionId)
+  }
+  void generateSessionTitle(useSettings.getState().apiKey ?? '', titleModel, prompt, replyText)
+    .then((generated) => apply(generated || fallbackTitle(prompt)))
+    .catch(() => apply(fallbackTitle(prompt)))
+}
 
 /**
  * 请求并消费流：先补齐附件的 serverId，再发请求；流式增量按动画帧刷新内存，完成、失败或停止后落盘。
- * 补传失败时回复记为 upload 错误，可重试。
- * 服务端判定 file_id 失效时重新补传后重发，退避重试且次数有上限，超过则按原始报错收尾。
  */
 const streamReply = async (sessionId: string, initial: AssistantMessage, request: Request) => {
   const controller = new AbortController()
-  if (!getSession(sessionId)?.title) {
+  const needsTitle = !getSession(sessionId)?.title
+  if (needsTitle) {
     titleRequests.add(controller)
   }
   set((state) => ({ streaming: { ...state.streaming, [sessionId]: controller } }))
@@ -999,109 +1019,85 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
   }
   streamFlushes.set(sessionId, flush)
 
+  const usedModel = initial.model ?? getActiveModel()
+  let shouldGenerateTitle = false
+
   try {
-    for (let attempt = 0; ; attempt += 1) {
-      /** 附件补齐前出错属于上传失败，请求还没有发出 */
-      let preparing = true
-      let receivedContent = false
-      try {
-        const prepared = await prepareFiles(sessionId, request, controller.signal)
-        preparing = false
-        // 附件就绪后获取本轮信息；续写沿用原回答快照，重新生成的快照独立保存。
-        const latestReminder = prepared.prefix
-          ? prepared.prefix.latestReminder
-          : createLatestReminder(useSettings.getState())
-        reply = { ...reply, latestReminder }
-        updateReply(sessionId, reply)
-        persist(sessionId)
-        const messages = toRequestMessages(
-          prepared.history,
-          prepared.question,
-          prepared.prefix,
-          initial.thinking ?? false,
-          latestReminder
-        )
-        const events = streamMessage(
-          useSettings.getState().apiKey ?? '',
-          {
-            model: initial.model ?? MODEL,
-            system: SYSTEM_PROMPT,
-            messages,
-            thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
-            safety_check: SAFETY_CHECK,
-            tools: serverTools(initial.search ?? false),
-            ...(titleRequests.has(controller) ? { title: { enabled: true } } : {}),
-          },
-          controller.signal
-        )
-        const blockIndexes = new Map<number, number>()
-        for await (const event of events) {
-          receivedContent ||= event.type === 'content_block_start'
-          if (
-            event.type === 'message_delta' &&
-            (event.delta.stop_reason === 'end_turn' || event.delta.stop_reason === 'max_tokens') &&
-            event.delta.title?.trim() &&
-            titleRequests.has(controller) &&
-            !controller.signal.aborted &&
-            !get().importingHistory
-          ) {
-            const title = event.delta.title.trim()
-            updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
-            titleRequests.delete(controller)
-          }
-          reply = applyEvent(reply, event, Date.now(), blockIndexes)
-          if (document.visibilityState === 'hidden') {
-            flush()
-          } else {
-            frame ||= requestAnimationFrame(flush)
-          }
-        }
-        reply = settleReply(reply, 'done', Date.now())
-        break
-      } catch (error) {
-        if (controller.signal.aborted) {
-          reply = settleReply(reply, 'stopped', Date.now())
-          break
-        }
-        if (preparing) {
-          reply = settleReply(reply, 'error', Date.now(), {
-            kind: 'upload',
-            message: '',
-            localMessage: describeUploadError(error),
-            retryable: isRetryableApiError(error),
-          })
-          break
-        }
-        // 附件失效：重新补传后重发。收到过内容块（含丢弃的客户端工具）后不自动重发。
+    let preparing = true
+    try {
+      const prepared = await prepareFiles(sessionId, request, controller.signal)
+      preparing = false
+      const latestReminder = prepared.prefix
+        ? prepared.prefix.latestReminder
+        : createLatestReminder(useSettings.getState())
+      reply = { ...reply, latestReminder }
+      updateReply(sessionId, reply)
+      persist(sessionId)
+      const messages = toRequestMessages(
+        prepared.history,
+        prepared.question,
+        prepared.prefix,
+        initial.thinking ?? false,
+        latestReminder
+      )
+      const events = streamMessage(
+        useSettings.getState().apiKey ?? '',
+        {
+          model: usedModel,
+          system: SYSTEM_PROMPT,
+          messages,
+          thinking: { type: initial.thinking ? 'enabled' : 'disabled' },
+        },
+        controller.signal
+      )
+      const blockIndexes = new Map<number, number>()
+      for await (const event of events) {
         if (
-          attempt < FILE_RETRY_LIMIT &&
-          !receivedContent &&
-          reuploadInvalidatedFiles(sessionId, request, error)
+          event.type === 'message_delta' &&
+          (event.delta.stop_reason === 'end_turn' || event.delta.stop_reason === 'max_tokens') &&
+          event.delta.title?.trim() &&
+          titleRequests.has(controller) &&
+          !controller.signal.aborted &&
+          !get().importingHistory
         ) {
-          await waitForRetry(attempt, controller.signal)
-          if (controller.signal.aborted) {
-            reply = settleReply(reply, 'stopped', Date.now())
-            break
-          }
-          continue
+          const title = event.delta.title.trim()
+          updateSession(sessionId, (session) => (session.title ? session : { ...session, title }))
+          titleRequests.delete(controller)
         }
-        if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
-          // 已收到 message_delta 的结束原因，只是缺了结尾的 message_stop
-          reply = settleReply(reply, 'done', Date.now())
-        } else if (error instanceof ApiError) {
-          reply = settleReply(reply, 'error', Date.now(), {
-            kind: error.kind,
-            message: error.message,
-            status: error.status,
-            localMessage: error.localMessage,
-          })
+        reply = applyEvent(reply, event, Date.now(), blockIndexes)
+        if (document.visibilityState === 'hidden') {
+          flush()
         } else {
-          reply = settleReply(reply, 'error', Date.now(), {
-            kind: 'protocol',
-            message: error instanceof Error ? error.message : String(error),
-          })
+          frame ||= requestAnimationFrame(flush)
         }
-        break
+      }
+      reply = settleReply(reply, 'done', Date.now())
+      shouldGenerateTitle = titleRequests.has(controller) && !controller.signal.aborted
+    } catch (error) {
+      if (controller.signal.aborted) {
+        reply = settleReply(reply, 'stopped', Date.now())
+      } else if (preparing) {
+        reply = settleReply(reply, 'error', Date.now(), {
+          kind: 'upload',
+          message: '',
+          localMessage: describeUploadError(error),
+          retryable: isRetryableApiError(error),
+        })
+      } else if (error instanceof ApiError && error.kind === 'interrupted' && reply.stopReason) {
+        reply = settleReply(reply, 'done', Date.now())
+        shouldGenerateTitle = titleRequests.has(controller)
+      } else if (error instanceof ApiError) {
+        reply = settleReply(reply, 'error', Date.now(), {
+          kind: error.kind,
+          message: error.message,
+          status: error.status,
+          localMessage: error.localMessage,
+        })
+      } else {
+        reply = settleReply(reply, 'error', Date.now(), {
+          kind: 'protocol',
+          message: error instanceof Error ? error.message : String(error),
+        })
       }
     }
   } finally {
@@ -1115,5 +1111,11 @@ const streamReply = async (sessionId: string, initial: AssistantMessage, request
       ),
     }))
     persist(sessionId)
+    if (shouldGenerateTitle && !getSession(sessionId)?.title) {
+      const replyText = getReplyPlainText(reply)
+      if (replyText) {
+        autoGenerateTitle(sessionId, usedModel, request.question.content, replyText)
+      }
+    }
   }
 }

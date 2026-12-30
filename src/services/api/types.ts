@@ -4,7 +4,7 @@
  * 声明 deepseek_web_search / deepseek_read_url 或设置 safety_check.level 为 high 时进入扩展模式。
  */
 
-export type ChatModel = 'deepseek-flash' | 'deepseek-v4-pro'
+export type ChatModel = string
 
 // ---------- 响应：内容块 ----------
 
@@ -132,6 +132,8 @@ export type TextBlockParam = { type: 'text'; text: string }
 export type FileBlockParam = {
   type: 'image' | 'document'
   source: { type: 'file'; file_id: string }
+  name?: string
+  mimeType?: string
 }
 
 /** 接口接受的调用块；历史只回传 kind 为 read_link 的调用 */
@@ -174,11 +176,11 @@ export type DeepseekReadUrlTool = {
 
 export type CreateMessageRequest = {
   model: ChatModel
-  system: string
+  system?: string
   messages: MessageParam[]
   thinking: { type: 'enabled' | 'disabled' }
-  tools: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
-  safety_check: { level: 'high' }
+  tools?: (DeepseekWebSearchTool | DeepseekReadUrlTool)[]
+  safety_check?: { level: 'high' }
   title?: { enabled: boolean }
 }
 

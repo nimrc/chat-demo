@@ -1,10 +1,11 @@
 import { openDB, type DBSchema, type IDBPDatabase } from 'idb'
+import { isManagedAuth, useAuth } from '../auth.js'
 import { toSessionSummary, type Session, type SessionSummary } from './types.js'
 
 /** IndexedDB 存储结构版本；新增或调整存储、索引时递增。 */
 const DB_VERSION = 11
 
-/** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及没有 serverId 时补传。 */
+/** 文件原件按附件的本地 id 存储，所有引用同一 id 的消息共用一份；用于缩略图、打开查看，以及发送请求时内联编码。 */
 export type StoredFile = {
   id: string
   blob: Blob
@@ -14,24 +15,24 @@ export type StoredFile = {
 type StoredSessionSummary = SessionSummary & { fileIds: string[] }
 
 interface ChatDB extends DBSchema {
-  /** 当前使用的会话，界面读写都在这里 */
   sessions: { key: string; value: Session }
   sessionSummaries: {
     key: string
     value: StoredSessionSummary
     indexes: { fileIds: string }
   }
-  /** 当前使用的文件原件 */
   files: { key: string; value: StoredFile }
-  /**
-   * 历史导入的暂存：导入过程中会话与原件只写入这两个存储，`sessions` / `files` 保持不变；
-   * 全部校验通过后在一个事务中替换正式数据并清空暂存，失败时只清空暂存。
-   */
   sessionsStaging: { key: string; value: Session }
   filesStaging: { key: string; value: StoredFile }
 }
 
 let dbPromise: Promise<IDBPDatabase<ChatDB>> | null = null
+const uploadedFileIds = new Set<string>()
+
+const cacheKey = (id: string) => {
+  const email = useAuth.getState().user?.email
+  return isManagedAuth() && email ? `${email}:${id}` : id
+}
 
 const storedSummary = (session: Session): StoredSessionSummary => ({
   ...toSessionSummary(session),
@@ -52,11 +53,9 @@ const abortTransaction = (tx: { abort(): void }) => {
   }
 }
 
-// 每个操作拿到连接后立即创建事务；IndexedDB 按创建顺序执行范围重叠的事务，读取总能看到之前发起的写入。
 const getDB = () =>
   (dbPromise ??= openDB<ChatDB>('chat-demo', DB_VERSION, {
     upgrade(db, _oldVersion, _newVersion, tx) {
-      // 初始化当前格式需要的存储与索引，不迁移旧消息。
       for (const name of ['sessions', 'files', 'sessionsStaging', 'filesStaging'] as const) {
         if (!db.objectStoreNames.contains(name)) {
           db.createObjectStore(name, { keyPath: 'id' })
@@ -70,18 +69,112 @@ const getDB = () =>
       }
     },
   }).catch((error: unknown) => {
-    // 打开失败后允许界面重试，避免一直复用已拒绝的 Promise。
     dbPromise = null
     throw error
   }))
 
-export const loadSessionSummaries = async (): Promise<SessionSummary[]> =>
-  (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
+const chatApi = async (path: string, init?: RequestInit): Promise<Response> => {
+  const response = await fetch(`/api/chat${path}`, {
+    credentials: 'same-origin',
+    ...init,
+  })
+  if (response.status === 401) {
+    window.location.assign('/auth/login')
+    throw new Error('Authentication required')
+  }
+  return response
+}
 
-export const loadSession = async (id: string): Promise<Session | undefined> =>
-  (await getDB()).get('sessions', id)
+const uploadFileToServer = async (file: StoredFile): Promise<void> => {
+  const key = cacheKey(file.id)
+  if (uploadedFileIds.has(key)) {
+    return
+  }
+  const response = await chatApi(`/files/${encodeURIComponent(file.id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': file.blob.type || 'application/octet-stream' },
+    body: file.blob,
+  })
+  if (!response.ok) {
+    throw new Error(`Upload file ${file.id} failed (${response.status})`)
+  }
+  uploadedFileIds.add(key)
+}
+
+const cacheFilesLocally = async (files: StoredFile[]) => {
+  if (!files.length) {
+    return
+  }
+  try {
+    const tx = (await getDB()).transaction('files', 'readwrite')
+    await Promise.all([
+      ...files.map((file) => tx.store.put({ id: cacheKey(file.id), blob: file.blob })),
+      tx.done,
+    ])
+  } catch {
+    // 本地缓存失败不影响服务端持久化
+  }
+}
+
+const runWithConcurrency = async <T>(items: T[], limit: number, worker: (item: T) => Promise<void>) => {
+  let index = 0
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      const current = items[index++]
+      await worker(current)
+    }
+  })
+  await Promise.all(workers)
+}
+
+export const loadSessionSummaries = async (): Promise<SessionSummary[]> => {
+  if (isManagedAuth()) {
+    const response = await chatApi('/sessions')
+    if (!response.ok) {
+      throw new Error(`Load sessions failed (${response.status})`)
+    }
+    const body = (await response.json()) as { sessions?: SessionSummary[] }
+    return (body.sessions ?? []).map(toSessionSummary)
+  }
+  return (await (await getDB()).getAll('sessionSummaries')).map(toSessionSummary)
+}
+
+export const loadSession = async (id: string): Promise<Session | undefined> => {
+  if (isManagedAuth()) {
+    const response = await chatApi(`/sessions/${encodeURIComponent(id)}`)
+    if (response.status === 404) {
+      return undefined
+    }
+    if (!response.ok) {
+      throw new Error(`Load session ${id} failed (${response.status})`)
+    }
+    return (await response.json()) as Session
+  }
+  return (await getDB()).get('sessions', id)
+}
 
 export const saveSession = async (session: Session, files: StoredFile[] = []): Promise<void> => {
+  if (isManagedAuth()) {
+    if (files.length > 0) {
+      await saveFiles(files)
+    }
+    const payload = JSON.stringify(session)
+    const keepalive =
+      typeof document !== 'undefined' &&
+      document.visibilityState === 'hidden' &&
+      payload.length < 60_000
+    const response = await chatApi(`/sessions/${encodeURIComponent(session.id)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: payload,
+      keepalive,
+    })
+    if (!response.ok) {
+      throw new Error(`Save session ${session.id} failed (${response.status})`)
+    }
+    return
+  }
+
   const summary = storedSummary(session)
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
   await Promise.all([
@@ -101,8 +194,19 @@ export const saveSession = async (session: Session, files: StoredFile[] = []): P
   ])
 }
 
-/** 未打开的会话也可重命名，只读取该会话，原子更新详情和列表。 */
 export const renameSession = async (id: string, title: string): Promise<void> => {
+  if (isManagedAuth()) {
+    const response = await chatApi(`/sessions/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title }),
+    })
+    if (!response.ok && response.status !== 404) {
+      throw new Error(`Rename session ${id} failed (${response.status})`)
+    }
+    return
+  }
+
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries'], 'readwrite')
   await Promise.all([
     (async () => {
@@ -123,8 +227,17 @@ export const renameSession = async (id: string, title: string): Promise<void> =>
   ])
 }
 
-/** 删除会话，仅清理已无会话引用的本地原件；远端文件不删。 */
 export const deleteSession = async (sessionId: string): Promise<void> => {
+  if (isManagedAuth()) {
+    const response = await chatApi(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'DELETE',
+    })
+    if (!response.ok && response.status !== 404) {
+      throw new Error(`Delete session ${sessionId} failed (${response.status})`)
+    }
+    return
+  }
+
   const tx = (await getDB()).transaction(['sessions', 'sessionSummaries', 'files'], 'readwrite')
   await Promise.all([
     (async () => {
@@ -155,12 +268,44 @@ const putFiles = async (store: 'files' | 'filesStaging', files: StoredFile[]) =>
   await Promise.all([...files.map((file) => tx.store.put(file)), tx.done])
 }
 
-export const saveFiles = (files: StoredFile[]): Promise<void> => putFiles('files', files)
+export const saveFiles = async (files: StoredFile[]): Promise<void> => {
+  if (!files.length) {
+    return
+  }
+  if (isManagedAuth()) {
+    await runWithConcurrency(files, 4, uploadFileToServer)
+    await cacheFilesLocally(files)
+    return
+  }
+  await putFiles('files', files)
+}
 
-export const loadFile = async (id: string): Promise<Blob | undefined> =>
-  (await (await getDB()).get('files', id))?.blob
+export const loadFile = async (id: string): Promise<Blob | undefined> => {
+  if (isManagedAuth()) {
+    const key = cacheKey(id)
+    try {
+      const cached = (await (await getDB()).get('files', key))?.blob
+      if (cached) {
+        return cached
+      }
+    } catch {
+      // fall through to server
+    }
+    const response = await chatApi(`/files/${encodeURIComponent(id)}`)
+    if (response.status === 404) {
+      return undefined
+    }
+    if (!response.ok) {
+      throw new Error(`Load file ${id} failed (${response.status})`)
+    }
+    const blob = await response.blob()
+    uploadedFileIds.add(key)
+    await cacheFilesLocally([{ id, blob }])
+    return blob
+  }
+  return (await (await getDB()).get('files', id))?.blob
+}
 
-/** 清空导入暂存：开始导入前清除上次中断（如关闭页面）遗留的数据，导入失败后清除本次写入。 */
 export const clearStaging = async (): Promise<void> => {
   const tx = (await getDB()).transaction(['sessionsStaging', 'filesStaging'], 'readwrite')
   await Promise.all([
@@ -178,10 +323,18 @@ export const addStagingSessions = async (sessions: Session[]): Promise<void> => 
   await Promise.all([...sessions.map((session) => tx.store.add(session)), tx.done])
 }
 
-export const saveStagingFiles = (files: StoredFile[]): Promise<void> =>
-  putFiles('filesStaging', files)
+export const saveStagingFiles = async (files: StoredFile[]): Promise<void> => {
+  if (!files.length) {
+    return
+  }
+  if (isManagedAuth()) {
+    await runWithConcurrency(files, 4, uploadFileToServer)
+    await cacheFilesLocally(files)
+    return
+  }
+  await putFiles('filesStaging', files)
+}
 
-/** 回填 MIME，保留归档中的 isImage 标识。 */
 export const updateStagingFileTypes = async (
   types: ReadonlyMap<string, string>,
   sessionIds: ReadonlySet<string>
@@ -224,11 +377,32 @@ export const updateStagingFileTypes = async (
   ])
 }
 
-/**
- * 导入完成后用暂存替换正式数据：同一事务中替换会话、摘要和原件，并清空暂存。
- * 逐条游标复制，同一时间只读取一条记录；事务失败时整体回滚，正式数据不变。
- */
 export const commitStaging = async (): Promise<SessionSummary[]> => {
+  if (isManagedAuth()) {
+    const db = await getDB()
+    const stagedSessions = await db.getAll('sessionsStaging')
+    if (stagedSessions.length === 0) {
+      const response = await chatApi('/sessions', { method: 'DELETE' })
+      if (!response.ok) {
+        throw new Error(`Clear server sessions failed (${response.status})`)
+      }
+      uploadedFileIds.clear()
+      await clearStaging()
+      return []
+    }
+    const response = await chatApi('/sessions/replace', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessions: stagedSessions }),
+    })
+    if (!response.ok) {
+      throw new Error(`Replace server sessions failed (${response.status})`)
+    }
+    const body = (await response.json()) as { sessions?: SessionSummary[] }
+    await clearStaging()
+    return (body.sessions ?? []).map(toSessionSummary)
+  }
+
   const summaries: SessionSummary[] = []
   const tx = (await getDB()).transaction(
     ['sessions', 'sessionSummaries', 'files', 'sessionsStaging', 'filesStaging'],
@@ -255,17 +429,14 @@ export const commitStaging = async (): Promise<SessionSummary[]> => {
       }
       await tx.objectStore(from).clear()
     } catch (error) {
-      // 同步抛出的错误不会让事务自动回滚，需显式中止，避免只提交清空和部分移入。
       abortTransaction(tx)
       throw error
     }
   }
   await Promise.all([move('sessionsStaging', 'sessions'), move('filesStaging', 'files'), tx.done])
-  // 直接返回本次提交的列表，调用方无需在替换成功后再发起可能失败的读取。
   return summaries
 }
 
-/** 本地存储失败不打断对话，只在控制台留痕 */
 export const reportStorageError = (action: string) => (error: unknown) => {
   // eslint-disable-next-line no-console
   console.error(`[storage] ${action} failed`, error)

@@ -212,6 +212,7 @@ const message: Read<ChatMessage> = (value) => {
       'CONTEXT_LENGTH_EXCEEDED',
       'TIMEOUT'
     )(item.status),
+    ...('model' in item ? { model: nullable(string)(item.model) } : {}),
     thinking_enabled: boolean(item.thinking_enabled),
     search_enabled: boolean(item.search_enabled),
     accumulated_token_usage: count(item.accumulated_token_usage),
