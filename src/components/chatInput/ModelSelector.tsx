@@ -14,19 +14,20 @@ export const ModelSelector = ({ disabled = false }: { disabled?: boolean }) => {
   const loading = useModels((state) => state.loading)
   const [open, setOpen] = useState(false)
 
-  const { anchorRef, floatingRef, position } = useAnchoredPosition<
-    HTMLButtonElement,
-    HTMLDivElement
-  >(open, { align: 'start', maxHeight: 320, minSpace: 160 })
-  useDismiss(open, [anchorRef, floatingRef], () => setOpen(false), { captureEscape: true })
-
-  const activeIcon = getModelIcon(selectedModel)
   const options =
     models.length > 0
       ? models
       : selectedModel
         ? [{ id: selectedModel }]
         : []
+
+  const { anchorRef, floatingRef, position } = useAnchoredPosition<
+    HTMLButtonElement,
+    HTMLDivElement
+  >(open, { align: 'start', maxHeight: 320, minSpace: 160, measureKey: options.length })
+  useDismiss(open, [anchorRef, floatingRef], () => setOpen(false), { captureEscape: true })
+
+  const activeIcon = getModelIcon(selectedModel)
 
   return (
     <>
